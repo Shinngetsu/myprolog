@@ -1,47 +1,11 @@
 '''
 # Prolog処理モデル
 '''
-from collections.abc import Iterator, Iterable, Callable
-import dataclasses as dc, abc
-
-# サポート関数
-def flat[A](itritr: Iterable[Iterable[A]]) -> Iterator[A]:
-    '''### イテレータのフラット化'''
-    for itr in itritr: yield from itr
-
-type Morph[A] = Callable[[A], A]
-class FuncComp[A]:
-    'ネストフリーな合成関数'
-    def __init__(self, *morphs: Morph[A]):
-        self.morphs = morphs
-    def __call__(self, x: A) -> A:
-        for m in self.morphs: x = m(x)
-        return x
-def fcomp[A](*morphs: Morph[A]):
-    '''ネストフリーな関数合成'''
-    return FuncComp[A](*tuple(flat(
-        m.morphs if isinstance(m, FuncComp) else (m,) # type: ignore
-        for m in morphs)))
-type FlatMorph[A] = Callable[[A], Iterator[A]]
-class FlatFuncComp[A]:
-    '別にネストフリーでもなんでもないフラット化関数の合成'
-    def __init__(self, *fmorphs: FlatMorph[A]):
-        self.fmorphs = fmorphs
-    def __call__(self, x: A) -> Iterator[A]:
-        ix = iter((x,))
-        for m in self.fmorphs:
-            ix = flat(m.__call__(x) for x in ix)
-        return ix
-def ffcomp[A](*fmorphs: FlatMorph[A]):
-    '''フラット化関数の合成'''
-    return FlatFuncComp(*tuple(flat(
-        m.fmorphs if isinstance(m, FlatFuncComp) else (m,) # type: ignore
-        for m in fmorphs)))
-
-# 処理モデル内のエラー
-class PrologRuntimeError(Exception): pass
-class PrologNonCallableError(PrologRuntimeError): pass
-class PrologNonEvalableError(PrologRuntimeError): pass
+from collections.abc import Iterator, Callable, Iterable
+import dataclasses as dc
+from errors import *
+from memento import Memento, Mementos, Memento_DoNothing
+from morphs import FlatMorph, ffcomp, fcomp
 
 # 値
 class VALUE:
@@ -62,6 +26,7 @@ class VALUE:
         return self
 class ATOM(VALUE):
     '### 構造を持たない値'
+
 class TYPE(ATOM):
     '### 構造体の振る舞いを変更できる値'
     def call(self, db: DB, citr: CtxItr, a: tuple[VALUE,...]=()) -> CtxItr:
@@ -72,9 +37,28 @@ class TYPE(ATOM):
         return ''
     def __repr__(self) -> str: return self.show()
 
+# 構造データ
+@dc.dataclass(frozen=True)
+class struct(VALUE):
+    '''### 構造値
+    tによって処理の振る舞いが変わります。vは任意の長さの値です。'''
+    t: TYPE
+    v: tuple[VALUE,...]
+    def call(self, db: DB, citr: CtxItr): return self.t.call(db, citr, self.v)
+    def eval(self, db: DB, ctx: Scope) -> VALUE: return self.t.eval(db, ctx, self.v)
+    def deref(self, ctx: Scope) -> tuple[VALUE, Memento]:
+        vs: list[VALUE] = []
+        mementos: list[Memento] = []
+        for i in self.v:
+            iv, im = i.deref(ctx)
+            vs.append(iv)
+            mementos.append(im)
+        return struct(self.t, tuple(vs)), Mementos(*mementos)
+    def deref_nowrite(self, ctx: Scope) -> VALUE:
+        return struct(self.t, tuple(i.deref_nowrite(ctx) for i in self.v))
+
 # Consの定義
 # Consは早くしたいので特別に実装する
-class PrologConsCantBeTupleError(PrologRuntimeError): pass
 @dc.dataclass(frozen=True)
 class cons(VALUE):
     '''### cons
@@ -122,28 +106,7 @@ def cons_from_itr(itr: Iterable[VALUE]) -> cons:
     for i in list(itr)[::-1]: res = cons(i, res)
     return res
 
-# 構造データ
-@dc.dataclass(frozen=True)
-class struct(VALUE):
-    '''### 構造値
-    tによって処理の振る舞いが変わります。vは任意の長さの値です。'''
-    t: TYPE
-    v: tuple[VALUE,...]
-    def call(self, db: DB, citr: CtxItr): return self.t.call(db, citr, self.v)
-    def eval(self, db: DB, ctx: Scope) -> VALUE: return self.t.eval(db, ctx, self.v)
-    def deref(self, ctx: Scope) -> tuple[VALUE, Memento]:
-        vs: list[VALUE] = []
-        mementos: list[Memento] = []
-        for i in self.v:
-            iv, im = i.deref(ctx)
-            vs.append(iv)
-            mementos.append(im)
-        return struct(self.t, tuple(vs)), Mementos(*mementos)
-    def deref_nowrite(self, ctx: Scope) -> VALUE:
-        return struct(self.t, tuple(i.deref_nowrite(ctx) for i in self.v))
-
 # 変数
-class PrologHasNoValueVariableError(PrologRuntimeError): pass
 @dc.dataclass(frozen=True)
 class var(VALUE): # 表現変数
     '''### 変数
@@ -187,131 +150,6 @@ class RefVar(VALUE): # 参照変数
         return self
     def __repr__(self) -> str: return '$' + self.name + f'<{id(self.vg)}>'
 
-# 構造型の振る舞い実装
-@dc.dataclass(frozen=True)
-class symbol(TYPE):
-    '''### シンボル
-    単なる要素として扱われるほか、ルール名の指定にも使います。'''
-    name: str
-    def call(self, db: DB, citr: CtxItr, a: tuple[VALUE, ...] = ()) -> CtxItr:
-        rules = db.rules.get((self.name, len(a)))
-        if rules is None: return citr.mark_fail()
-        if a: # 引数を渡された場合 name/引数長のマッチングを行う
-            def fm(ctx: Scope) -> Iterator[Scope]:
-                iav: list[VALUE] = [] ; iam: list[Memento] = []
-                for i in a:
-                    iv, im = i.deref(ctx)
-                    iav.append(iv) ; iam.append(im)
-                iamemento = Mementos(*iam)
-                for r in rules:
-                    enter_res = ctx.make_child(list(zip(iav, r.alities)))
-                    if enter_res is None: continue
-                    ictx, memento = enter_res
-                    icitr = some(ictx)
-                    for c in r.goals:
-                        icitr = c.call(db, icitr)
-                        if icitr.fail: break
-                    else:
-                        yield from (ictx for _ in icitr)
-                    memento.rollback()
-                    if icitr.cut: break
-                iamemento.rollback()
-        else: # 引数を渡されなかった場合 name/0のマッチングを行う
-            def fm(ctx: Scope) -> Iterator[Scope]:
-                for r in rules:
-                    icitr = some(ctx)
-                    for c in r.goals:
-                        icitr = c.call(db, icitr)
-                        if icitr.fail: break
-                    else:
-                        yield from icitr
-                    if icitr.cut: break
-        return citr.fmap(fm)
-    def show(self, a: tuple[VALUE, ...] = ()) -> str:
-        if a: return self.name + '(' + ', '.join(repr(i) for i in a) + ')'
-        return self.name
-# 二項演算子
-class BINOP(TYPE):
-    @property
-    def _op(self) -> str: return ''
-    def show(self, a: tuple[VALUE, ...] = ()) -> str:
-        if a and len(a) == 2: return repr(a[0]) + f' {self._op} ' + repr(a[1])
-        if a: return f"'{self._op}'(" + ', '.join(repr(i) for i in a) + ")?"
-        return f"'{self._op}'"
-@dc.dataclass(frozen=True)
-class unify(BINOP):
-    def call(self, db: DB, citr: CtxItr, a: tuple[VALUE, ...] = ()) -> CtxItr:
-        if a:
-            l, r = a
-            def fm(ctx: Scope) -> Iterator[Scope]:
-                memento = ctx.unificate(l.deref_nowrite(ctx), r.deref_nowrite(ctx))
-                if memento is not None:
-                    yield ctx ; memento.rollback()
-            return citr.fmap(fm)
-        raise PrologNonCallableError()
-    @property
-    def _op(self) -> str: return '='
-@dc.dataclass(frozen=True)
-class evnify(BINOP):
-    def call(self, db: DB, citr: CtxItr, a: tuple[VALUE, ...] = ()) -> CtxItr:
-        if a:
-            l, r = a
-            def fm(ctx: Scope) -> Iterator[Scope]:
-                memento = ctx.unificate(l.deref_nowrite(ctx), r.deref_nowrite(ctx).eval(db, ctx))
-                if memento is not None:
-                    yield ctx ; memento.rollback()
-            return citr.fmap(fm)
-        raise PrologNonCallableError()
-    @property
-    def _op(self) -> str: return 'is'
-@dc.dataclass(frozen=True)
-class eq(BINOP):
-    def call(self, db: DB, citr: CtxItr, a: tuple[VALUE, ...] = ()) -> CtxItr:
-        if a:
-            l, r = a
-            return citr.filter(lambda c: l.deref_nowrite(c) == r.deref_nowrite(c))
-        raise PrologNonCallableError()
-    @property
-    def _op(self) -> str: return '=='
-@dc.dataclass(frozen=True)
-class eveq(BINOP):
-    def call(self, db: DB, citr: CtxItr, a: tuple[VALUE, ...] = ()) -> CtxItr:
-        if a:
-            l, r = a
-            return citr.filter(lambda c: l.deref_nowrite(c).eval(db, c) == r.deref_nowrite(c).eval(db, c))
-        raise PrologNonCallableError()
-    @property
-    def _op(self) -> str: return '=:='
-
-class PrologTypeObjRequiredError(PrologRuntimeError): pass
-class PrologConsObjRequiredError(PrologRuntimeError): pass
-@dc.dataclass(frozen=True)
-class univ(BINOP):
-    def call(self, db: DB, citr: CtxItr, a: tuple[VALUE, ...] = ()) -> CtxItr:
-        if a:
-            l, r = a
-            def fm(ctx: Scope) -> Iterator[Scope]:
-                lv, lm = l.deref(ctx) ; rv, rm = r.deref(ctx)
-                if isinstance(lv, struct) and isinstance(rv, (var, cons)):
-                    lv = cons(lv.t, cons_from_itr(lv.v))
-                elif isinstance(lv, cons) and isinstance(rv, (var, cons)):
-                    lv = cons(cons_type(), cons(lv.car, cons(lv.cdr, nil())))
-                elif isinstance(lv, var) and isinstance(rv, cons):
-                    if not isinstance(rv.cdr, cons): raise PrologConsObjRequiredError()
-                    if isinstance(rv.car, cons_type):
-                        rv = cons(*rv.cdr.get_tuple())
-                    else:
-                        if not isinstance(rv.car, TYPE): raise PrologTypeObjRequiredError()
-                        rv = struct(rv.car, rv.cdr.get_tuple())
-                else: raise PrologRuntimeError("=../2の引数が不正な組み合わせです")
-                if (memento:=ctx.unificate(lv, rv)) is not None:
-                    yield ctx ; memento.rollback()
-                rm.rollback() ; lm.rollback()
-            return citr.fmap(fm)
-        raise PrologNonCallableError()
-    @property
-    def _op(self) -> str: return '=..'
-
 @dc.dataclass(frozen=True)
 class true(ATOM):
     def call(self, db: DB, citr: CtxItr) -> CtxItr: return citr
@@ -327,25 +165,7 @@ class cut(ATOM):
         return citr.mark_cut()
     def __repr__(self) -> str: return '!'
 
-class Memento(abc.ABC):
-    '''### 処理を巻き戻すための仕組み
-    すべてのメメントは、処理の逆順にrollbackを呼び出す必要があります。'''
-    @abc.abstractmethod
-    def rollback(self): pass
-    def merge(self, other: Memento) -> Memento: return Mementos(self, other)
-class Mementos(Memento):
-    '''### 集積メメント
-    items要素は巻き戻す順番になっています。__init__では処理した順番で設定してください。'''
-    def __init__(self, *items: Memento):
-        self.items = tuple(flat(
-            i.items if isinstance(i, Mementos) else (i,)
-            for i in items[::-1] if not isinstance(i, Memento_DoNothing)))
-    def rollback(self):
-        for i in self.items: i.rollback()
-class Memento_DoNothing(Memento):
-    '''何もしないメメント'''
-    def rollback(self): pass
-    def merge(self, other: Memento) -> Memento: return other
+# メメント
 class Memento_SetVar(Memento):
     '''変数設定メメント'''
     def __init__(self, vname: str, ctx: Scope):
@@ -361,6 +181,8 @@ class Memento_SetVgFriend(Memento):
     def __init__(self, vg: VariableGroup): self.vg = vg
     def rollback(self):
         self.vg.friends.pop().friends.pop()
+
+# 論理変数グループ
 @dc.dataclass
 class VariableGroup:
     '''### 環境変数'''
@@ -384,6 +206,7 @@ class VariableGroup:
         frield.friends.append(self)
         return Memento_SetVgFriend(self)
 
+# スコープ
 @dc.dataclass
 class Scope:
     '''# スコープ
@@ -527,6 +350,9 @@ class Scope:
         return res + ', '.join(f'{n} = {repr(v.ref.deref_nowrite(self))}' for n, v in self.vgr.items() if v.ref is not None)
 
 class CtxItr:
+    '''### スコープイテレータ
+    - cut: カットフラグです。イテレータで管理することでオーバーヘッドを抑えています。
+    - fail: 失敗フラグです。処理側はイテレータを呼び出すまでもなく処理を中断できます。'''
     def __init__(self, itr: Iterator[Scope]|None, cut: bool=False):
         if itr is None: self.fail = True
         else: self.__itr = itr ; self.fail = False
@@ -539,12 +365,18 @@ class CtxItr:
     def mark_fail(self) -> CtxItr: self.fail = True ; return self
     def mark_cut(self) -> CtxItr: self.cut = True ; return self
     def fmap(self, fmapper: FlatMorph[Scope]) -> CtxItr:
+        '''### フラット写像
+        イテレータ化関手を使い、フラット化したシーケンスを生成します。'''
         if self.fail: return self
         return FmapCtxItr(fmapper, self)
     def map(self, mapper: Callable[[Scope], Scope]) -> CtxItr:
+        '''### 写像
+        要素の写像を生成します。'''
         if self.fail: return self
         return MapCtxItr(mapper, self)
     def filter(self, filter: Callable[[Scope], bool]) -> CtxItr:
+        '''### フィルタ
+        述語を満たさない要素を排除します。'''
         if self.fail: return self
         return FilterCtxItr(filter, self)
 def some(ctx: Scope) -> CtxItr: return CtxItr(iter((ctx,)))
@@ -568,6 +400,8 @@ class FmapCtxItr(CtxItr):
         if self.fail: return self
         return FmapCtxItr(ffcomp(fmapper, self.fn), self.parent)
 class MapCtxItr(CtxItr):
+    '''### 写像用のコンテキストイテレータ
+    写像の重ね掛けがある場合、コールスタックを抑える関数合成を行います。'''
     def __init__(self, fn: Callable[[Scope], Scope], parent: CtxItr):
         self.fn = fn ; self.parent = parent
         self.cut = self.parent.cut
